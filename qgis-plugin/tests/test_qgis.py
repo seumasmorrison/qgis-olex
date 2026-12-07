@@ -175,6 +175,75 @@ class TestImport(unittest.TestCase):
         QgsProject.instance().removeAllMapLayers()
 
 
+    def test_export_near_site(self):
+        from qgis.core import QgsDistanceArea, QgsFeature, QgsGeometry, QgsPointXY, QgsProcessingFeatureSourceDefinition
+        site = QgsPointXY(-5.6, 57.0)
+        points = QgsVectorLayer("Point?crs=EPSG:4326&field=name:string", "points", "memory")
+        lines = QgsVectorLayer("LineString?crs=EPSG:4326&field=name:string", "lines", "memory")
+        shapes = {
+            "point 500 m north": [(-5.6, 57.0045)],
+            "point 1500 m north": [(-5.6, 57.0135)],
+            "long line 300 m north": [(-5.9, 57.0027), (-5.3, 57.0027)],
+            "far": [(-5.0, 58.0), (-5.01, 58.0)],
+            "east": [(-5.57, 57.0)],
+        }
+        feats = []
+        for name, pts in shapes.items():
+            f = QgsFeature(points.fields())
+            f.setAttributes([name])
+            # one position: a point (for the points layer); more: a line
+            geom = (QgsGeometry.fromPointXY(QgsPointXY(*pts[0])) if len(pts) == 1
+                    else QgsGeometry.fromPolylineXY([QgsPointXY(*p) for p in pts]))
+            f.setGeometry(geom)
+            feats.append(f)
+        points.dataProvider().addFeatures([f for f in feats if f.geometry().type() == 0])
+        lines.dataProvider().addFeatures([f for f in feats if f.geometry().type() == 1])
+
+        def export(layer, **kw):
+            path = os.path.join(self.tmp.name, "near.txt")
+            if os.path.exists(path):
+                os.remove(path)
+            processing.run("olex:exportolex", {"INPUT": layer, "NAME_FIELD": "name", "OUTPUT": path, **kw})
+            return sorted(b.positions[0].name for b in ox.read_path(path).blocks)
+
+        at_site = "-5.6,57.0 [EPSG:4326]"
+        self.assertEqual(export(points, SITE_POINT=at_site, WITHIN=1000),
+                         ["point 500 m north"])
+        line_names = export(lines, SITE_POINT=at_site, WITHIN=1000)
+        self.assertEqual(line_names, ["long line 300 m north"])
+        whole = ox.read_path(os.path.join(self.tmp.name, "near.txt")).blocks[0]
+        self.assertEqual(len(whole.positions), 2)                 # not cut at the circle
+        self.assertAlmostEqual(whole.positions[0].lon, -5.9)
+        with self.assertRaises(Exception):                       # nothing within 400 m
+            export(points, SITE_POINT=at_site, WITHIN=400)
+        self.assertEqual(len(export(points)), 3)                  # no site: everything
+
+        # metres on the ellipsoid: just inside and just outside the true distance of "east"
+        da = QgsDistanceArea()
+        da.setEllipsoid("WGS84")
+        d = da.measureLine(site, QgsPointXY(-5.57, 57.0))
+        self.assertIn("east", export(points, SITE_POINT=at_site, WITHIN=d + 1))
+        self.assertNotIn("east", export(points, SITE_POINT=at_site, WITHIN=d - 1))
+
+        # a site picked from a layer in British National Grid: its selected feature only
+        use_helmert()
+        sites = QgsVectorLayer("Point?crs=EPSG:27700&field=site:string", "sites", "memory")
+        far_site, our_site = QgsFeature(sites.fields()), QgsFeature(sites.fields())
+        far_site.setAttributes(["elsewhere"])
+        far_site.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(100000, 900000)))
+        our_site.setAttributes(["ours"])
+        bng = QgsGeometry.fromPointXY(site)
+        from qgis.core import QgsCoordinateReferenceSystem as Crs, QgsCoordinateTransform
+        bng.transform(QgsCoordinateTransform(Crs("EPSG:4326"), Crs("EPSG:27700"), QgsProject.instance()))
+        our_site.setGeometry(bng)
+        sites.dataProvider().addFeatures([far_site, our_site])
+        QgsProject.instance().addMapLayer(sites)
+        sites.selectByIds([2])
+        self.assertEqual(export(points, SITE=QgsProcessingFeatureSourceDefinition(sites.id(), selectedFeaturesOnly=True),
+                                WITHIN=1000), ["point 500 m north"])
+        QgsProject.instance().removeAllMapLayers()
+
+
 @unittest.skipUnless(os.path.isdir(TESTDATA), f"no test data in {TESTDATA}")
 class TestRealFiles(unittest.TestCase):
     def test_kis_orca(self):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Processing algorithms: import an Olex file, export features to an Olex file."""
 
+import math
 import os
 import zipfile
 import zlib
@@ -10,6 +11,7 @@ from qgis.core import (
     QgsProcessingAlgorithm, QgsProcessingException, QgsProcessingParameterBoolean,
     QgsProcessingParameterEnum, QgsProcessingParameterFeatureSink, QgsProcessingParameterFeatureSource,
     QgsProcessingParameterField, QgsProcessingParameterFile, QgsProcessingParameterFileDestination,
+    QgsProcessingParameterPoint, QgsRectangle,
     QgsProcessingParameterNumber, QgsProcessingParameterString, QgsProcessingOutputNumber,
     QgsFeature, QgsField, QgsFields, QgsGeometry, QgsPointXY,
 )
@@ -128,6 +130,9 @@ class ExportOlex(QgsProcessingAlgorithm):
     COLOUR = "COLOUR"
     PLOTTSETT = "PLOTTSETT"
     USE_OLEX_FIELDS = "USE_OLEX_FIELDS"
+    SITE = "SITE"
+    SITE_POINT = "SITE_POINT"
+    WITHIN = "WITHIN"
     OUTPUT = "OUTPUT"
     COLOURS = list(ox.OLEX_COLOURS)
 
@@ -148,7 +153,13 @@ class ExportOlex(QgsProcessingAlgorithm):
                 "a line or area. Note fields: written as an Olex note (MTekst), one line per field, "
                 "as 'field : value'.\n\n"
                 "With 'Use Olex fields' on, a layer made by 'Import Olex file' keeps its own symbols, "
-                "colours, plot sets, times and circles.")
+                "colours, plot sets, times and circles.\n\n"
+                "Near a site only: give a site layer (tick 'Selected features only' to use one "
+                "site), or type or click a site position, and a distance in metres. Only features "
+                "that come within that distance of the site are written. A feature that comes "
+                "within the distance is written whole: lines and areas are not cut. The distance is "
+                "measured from the nearest point of the feature to the site (or to the edge of a "
+                "site area), in metres on the ellipsoid. With no site, every feature is written.")
 
     def createInstance(self):
         return ExportOlex()
@@ -171,6 +182,15 @@ class ExportOlex(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterBoolean(
             self.USE_OLEX_FIELDS, "Use Olex fields (symbol, colour, plottsett, time, rutetype) where the layer has them",
             defaultValue=True))
+        self.addParameter(QgsProcessingParameterFeatureSource(
+            self.SITE, "Near a site only: site layer (optional; tick 'Selected features only' for one site)",
+            [SOURCE_POINT, SOURCE_POLYGON], optional=True))
+        self.addParameter(QgsProcessingParameterPoint(
+            self.SITE_POINT, "Near a site only: site position (optional; type or click on the map)",
+            optional=True))
+        self.addParameter(QgsProcessingParameterNumber(
+            self.WITHIN, "Within (metres) of the site", type=NUMBER_DOUBLE, defaultValue=1000.0,
+            minValue=0.0))
         self.addParameter(QgsProcessingParameterFileDestination(
             self.OUTPUT, "Olex file", fileFilter="Olex plot (*.gz);;Olex plain text (*.txt)"))
 
@@ -203,6 +223,13 @@ class ExportOlex(QgsProcessingAlgorithm):
             out_path += ".gz"
 
         xform = QgsCoordinateTransform(source.sourceCrs(), WGS84, context.transformContext())
+        sites = self._sites(parameters, context)
+        within = self.parameterAsDouble(parameters, self.WITHIN, context)
+        near = site_filter(sites, within, context) if sites else None
+        if near:
+            feedback.pushInfo(f"Writing only features within {within:g} m of {len(sites)} site "
+                              f"{'position' if len(sites) == 1 else 'positions or areas'}")
+        outside = 0
         when = ox.now_seconds()
         olex = ox.OlexFile(header=["Ferdig forenklet"])
         total = max(1, source.featureCount())   # -1 when not known
@@ -223,6 +250,9 @@ class ExportOlex(QgsProcessingAlgorithm):
                 if skipped <= 5:
                     feedback.reportError(f"Feature {feature.id()}: could not transform to WGS84 ({exc})")
                 continue
+            if near and not near(geom):
+                outside += 1
+                continue
             name = ql._text(feature[name_field]) if name_field else None
             notes = []
             for nf in note_fields:
@@ -237,10 +267,74 @@ class ExportOlex(QgsProcessingAlgorithm):
             feedback.setProgress(min(100.0, 100.0 * i / total))
         if feedback.isCanceled():
             raise QgsProcessingException("Cancelled: no file written")
+        if near and not olex.blocks:
+            raise QgsProcessingException(f"No features within {within:g} m of the site: no file written")
+        if outside:
+            feedback.pushInfo(f"Left out {outside} features more than {within:g} m from the site")
         ox.write_path(olex, out_path)
         feedback.pushInfo(f"Wrote {len(olex.blocks)} Olex objects to {out_path}" +
                           (f"; skipped {skipped} features with no usable geometry" if skipped else ""))
         return {self.OUTPUT: out_path}
+
+    def _sites(self, parameters, context):
+        """The site geometries in WGS84: the features of the site layer (its selection when
+        'Selected features only' is ticked) and the typed or clicked site position."""
+        sites = []
+        if parameters.get(self.SITE) not in (None, ""):
+            layer = self.parameterAsSource(parameters, self.SITE, context)
+            if layer is not None:
+                to_wgs84 = QgsCoordinateTransform(layer.sourceCrs(), WGS84, context.transformContext())
+                for feature in layer.getFeatures():
+                    geom = feature.geometry()
+                    if geom.isNull() or geom.isEmpty():
+                        continue
+                    geom = QgsGeometry(geom)
+                    geom.transform(to_wgs84)
+                    sites.append(geom)
+                if not sites:
+                    raise QgsProcessingException("The site layer has no features (or none selected)")
+        if parameters.get(self.SITE_POINT) not in (None, ""):
+            point = self.parameterAsPoint(parameters, self.SITE_POINT, context, WGS84)
+            sites.append(QgsGeometry.fromPointXY(point))
+        return sites
+
+
+def site_filter(sites, within_m, context):
+    """A test keep(geometry) -> bool: True when a WGS84 geometry comes within within_m metres of any
+    of the WGS84 site geometries. Each site gets an azimuthal equidistant projection centred on it,
+    so distances near the site are in metres on the WGS84 ellipsoid to well under 1 % for the
+    distances used here (a few km); a quick test on a box in degrees skips far features."""
+    tests = []
+    for site in sites:
+        centre = site.centroid().asPoint()
+        local_crs = QgsCoordinateReferenceSystem.fromProj(
+            f"+proj=aeqd +lat_0={centre.y()} +lon_0={centre.x()} +datum=WGS84 +units=m +no_defs")
+        to_local = QgsCoordinateTransform(WGS84, local_crs, context.transformContext())
+        local_site = QgsGeometry(site)
+        local_site.transform(to_local)
+        box = site.boundingBox()
+        dlat = within_m * 1.1 / 111000.0 + 1e-6
+        top = min(89.9, max(abs(box.yMinimum()), abs(box.yMaximum())) + dlat)
+        dlon = dlat / max(0.001, math.cos(math.radians(top)))
+        box = QgsRectangle(box.xMinimum() - dlon, box.yMinimum() - dlat,
+                           box.xMaximum() + dlon, box.yMaximum() + dlat)
+        tests.append((box, to_local, local_site))
+
+    def keep(geom):
+        bounds = geom.boundingBox()
+        for box, to_local, local_site in tests:
+            if not bounds.intersects(box):
+                continue
+            local = QgsGeometry(geom)
+            try:
+                local.transform(to_local)
+            except QgsCsException:
+                continue
+            if local.distance(local_site) <= within_m:
+                return True
+        return False
+
+    return keep
 
 
 class ImportOlexDepth(QgsProcessingAlgorithm):

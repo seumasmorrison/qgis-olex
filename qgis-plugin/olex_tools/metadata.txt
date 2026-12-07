@@ -4,7 +4,7 @@ qgisMinimumVersion=3.34
 qgisMaximumVersion=3.99
 description=Read and write Olex plotter files (olexplot .gz and KIS-ORCA Olex files)
 about=Adds Olex plotter files to QGIS as layers (marks, lines, areas, circles and named positions) and exports points, lines and polygons to an Olex file that the plotter can import. Also reads the KIS-ORCA subsea cable files for Olex. Also reads Olex depth exports (lat lon depth text) and, experimentally, binary Olex depth stores ('Format 3') into a point layer, with optional averaging into grid cells for large files. Processing tools: Olex > Import Olex file, Export to Olex file, Import Olex depth data. Uses only QGIS and the Python standard library. Not for navigation.
-version=0.2.2
+version=0.2.3
 author=seumasmorrison
 email=seumasmorrison@users.noreply.github.com
 homepage=https://github.com/seumasmorrison/qgis-olex
@@ -17,7 +17,8 @@ experimental=True
 deprecated=False
 hasProcessingProvider=yes
 server=False
-changelog=0.2.2 Robustness: a damaged or cut-short file gives a clear message instead of a Python error; a cancelled export writes no file; text depth lines with NaN or impossible positions are skipped; text with line breaks cannot break the written file; unknown block lines are written back; Fikspos and time 0 survive export; the export no longer changes the invalid-geometry setting for the rest of a model; scoped QGIS enum names, ready for QGIS 4. The depth tool help says hardness is kept only without cell averaging.
+changelog=0.2.3 Export near a site only: give a site (a feature of a sites layer, or a typed or clicked position) and a distance in metres, and only features that come within that distance are written. Features are kept whole, not cut; the distance is to the nearest point of the feature, in metres on the ellipsoid.
+    0.2.2 Robustness: a damaged or cut-short file gives a clear message instead of a Python error; a cancelled export writes no file; text depth lines with NaN or impossible positions are skipped; text with line breaks cannot break the written file; unknown block lines are written back; Fikspos and time 0 survive export; the export no longer changes the invalid-geometry setting for the rest of a model; scoped QGIS enum names, ready for QGIS 4. The depth tool help says hardness is kept only without cell averaging.
     0.2.1 Areas are filled in their Olex colour, see-through (0.1.0 to 0.2.0 filled them dark blue, because QGIS reads an 8-digit hex colour as alpha first). Marks with no symbol are drawn. Clearer positions in the stray-point warning.
     0.2.0 Reads binary Olex depth stores ('Format 3', EXPERIMENTAL: position and depth only), checked against text exports of the same plotters. Warns about a few stray points with no data around them. Cell averaging: the east-west cell size now follows the latitude of each row of cells; before, it came from the first point, so a stray first point made the cells too wide.
     0.1.1 Opens plotter files that have no file extension. Exports areas that cross themselves (common in plotter files) instead of refusing the layer. Tested on 24 plotter files from 2018 to 2024.
