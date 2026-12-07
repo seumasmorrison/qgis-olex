@@ -7,6 +7,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from qgis.core import (
     Qgis, QgsFeature, QgsField, QgsFields, QgsGeometry, QgsPointXY, QgsWkbTypes,
 )
+from qgis.core import QgsLayerMetadata
 
 from . import olexfile as ox
 
@@ -286,3 +287,51 @@ def symbol_colour(symbol: Optional[str]) -> str:
         if key in s:
             return colour
     return "#777777"
+
+
+# -- depth file origin (plotter serial number, export time) ---------------------------------
+def depth_label(header: Dict[str, str]) -> str:
+    """'sn1234, exported 2021-04-15 21:32' from ox.depth_header(), or '' when it has neither."""
+    parts = []
+    if header.get("serial"):
+        parts.append(f"sn{header['serial']}")
+    if header.get("exported"):
+        parts.append(f"exported {header['exported'][:16]}")
+    return ", ".join(parts)
+
+
+def depth_name_suffix(header: Dict[str, str]) -> str:
+    """' (sn1234, exported ...)' for a layer name, or ''. A serial number that only comes from the
+    file name is already in the layer name, so it is not repeated."""
+    if not header or (header.get("source") == "file name" and not header.get("exported")):
+        return ""
+    label = depth_label(header)
+    return f" ({label})" if label else ""
+
+
+def apply_depth_header(layer, header: Dict[str, str], path: str = "") -> None:
+    """Put the plotter serial number, export time and Olex version of a depth file in the layer
+    metadata (Layer Properties › Metadata) and in layer custom properties 'olex/...'."""
+    if layer is None or not header:
+        return
+    md = layer.metadata() if hasattr(layer, "metadata") else QgsLayerMetadata()
+    lines = []
+    if header.get("serial"):
+        lines.append(f"Olex plotter serial number: {header['serial']}"
+                     + (" (from the file name)" if header.get("source") == "file name" else ""))
+    if header.get("exported"):
+        lines.append(f"Exported: {header['exported']} (plotter clock; the file gives no time zone)")
+    if header.get("olex_version"):
+        lines.append(f"Olex version: {header['olex_version']}")
+    if header.get("header"):
+        lines.append(f"File header: {header['header']}")
+    if path:
+        lines.append(f"File: {path}")
+    md.setTitle(f"Olex depth data ({depth_label(header)})" if depth_label(header) else "Olex depth data")
+    md.setAbstract("\n".join(lines))
+    keywords = ["Olex", "depth"] + ([f"sn{header['serial']}"] if header.get("serial") else [])
+    md.addKeywords("Olex", keywords)
+    layer.setMetadata(md)
+    for key in ("serial", "exported", "olex_version"):
+        if header.get(key):
+            layer.setCustomProperty(f"olex/{key}", header[key])

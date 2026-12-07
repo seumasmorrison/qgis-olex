@@ -191,6 +191,27 @@ class TestFileTypes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ox.read_path(store)
 
+    def test_depth_header(self):
+        # made-up header, serial number and boat name
+        text = ("# Eksport av ekte  Mandag 3/2-2025 07:05:09  Olex 12.1 sn4321\n"
+                "# Format: lat lon dybde [ hardhet ] \n"
+                "30.1000000 -5.1000000 20.00\n")
+        store_bytes = b"Format 3\x00" + bytes(32)
+        with tempfile.TemporaryDirectory() as tmp:
+            export = self.write(tmp, "export.gz", gzip.compress(text.encode(ox.ENCODING)))
+            self.assertEqual(ox.depth_header(export), {
+                "header": "Eksport av ekte  Mandag 3/2-2025 07:05:09  Olex 12.1 sn4321",
+                "exported": "2025-02-03 07:05:09", "olex_version": "12.1", "serial": "4321",
+                "source": "header"})
+            store = self.write(tmp, "Testboat_sn4321_2025-02-03.gz", gzip.compress(store_bytes))
+            self.assertEqual(ox.depth_header(store), {"serial": "4321", "source": "file name"})
+            bare = self.write(tmp, "depths.gz", gzip.compress(store_bytes))
+            self.assertEqual(ox.depth_header(bare), {})
+            no_serial = self.write(tmp, "snapshot.txt", b"# Format: lat lon dybde\n30.1 -5.1 20.0\n")
+            self.assertEqual(ox.depth_header(no_serial), {})        # 'snapshot' is not a serial number
+            damaged = self.write(tmp, "cut_sn4321.gz", gzip.compress(text.encode(ox.ENCODING))[:20])
+            self.assertEqual(ox.depth_header(damaged).get("serial"), "4321")   # from the name; no error
+
     def test_depth_points_and_cells(self):
         with tempfile.TemporaryDirectory() as tmp:
             depth = self.write(tmp, "d.gz", gzip.compress(DEPTH.encode(ox.ENCODING)))

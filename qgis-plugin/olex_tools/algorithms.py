@@ -13,6 +13,7 @@ from qgis.core import (
     QgsProcessingParameterField, QgsProcessingParameterFile, QgsProcessingParameterFileDestination,
     QgsProcessingParameterPoint, QgsRectangle,
     QgsProcessingParameterNumber, QgsProcessingParameterString, QgsProcessingOutputNumber,
+    QgsProcessingOutputString, QgsProcessingLayerPostProcessorInterface,
     QgsFeature, QgsField, QgsFields, QgsGeometry, QgsPointXY,
 )
 
@@ -337,10 +338,31 @@ def site_filter(sites, within_m, context):
     return keep
 
 
+class _DepthHeaderPostProcessor(QgsProcessingLayerPostProcessorInterface):
+    """Puts the plotter serial number and export time in the metadata of the layer that
+    Processing loads at the end of 'Import Olex depth data'."""
+    instances = []   # Processing does not keep a reference: keep one until the layer is loaded
+
+    def __init__(self, header, path):
+        super().__init__()
+        self.header, self.path = header, path
+
+    def postProcessLayer(self, layer, context, feedback):
+        ql.apply_depth_header(layer, self.header, self.path)
+
+    @classmethod
+    def create(cls, header, path):
+        cls.instances = cls.instances[-20:] + [cls(header, path)]
+        return cls.instances[-1]
+
+
 class ImportOlexDepth(QgsProcessingAlgorithm):
     INPUT = "INPUT"
     CELL = "CELL"
     OUTPUT = "OUTPUT"
+    SERIAL = "SERIAL"
+    EXPORTED = "EXPORTED"
+    OLEX_VERSION = "OLEX_VERSION"
     BATCH = 10000
 
     def name(self):
@@ -362,7 +384,12 @@ class ImportOlexDepth(QgsProcessingAlgorithm):
                 "Binary depth stores (the plotter's own depth file, which starts with 'Format 3') are "
                 "read too. That reader is EXPERIMENTAL: Olex does not publish the layout, and it was "
                 "worked out from plotter files and checked against text exports of the same "
-                "plotters. It gives position and depth only. Not for navigation.")
+                "plotters. It gives position and depth only. Not for navigation.\n\n"
+                "The plotter serial number, the export time (plotter clock) and the Olex version "
+                "are read from the first line of a text export ('... 15/4-2021 21:32:05  Olex 11.6 "
+                "sn1234') and go in the layer name and in Layer Properties › Metadata. A binary "
+                "store has no header: the serial number is taken from the file name when it holds "
+                "'sn<digits>'.")
 
     def createInstance(self):
         return ImportOlexDepth()
@@ -376,6 +403,9 @@ class ImportOlexDepth(QgsProcessingAlgorithm):
             defaultValue=0.0, minValue=0.0))
         self.addParameter(QgsProcessingParameterFeatureSink(
             self.OUTPUT, "Depth points", type=SOURCE_POINT))
+        self.addOutput(QgsProcessingOutputString(self.SERIAL, "Plotter serial number"))
+        self.addOutput(QgsProcessingOutputString(self.EXPORTED, "Export time (plotter clock)"))
+        self.addOutput(QgsProcessingOutputString(self.OLEX_VERSION, "Olex version"))
 
     def processAlgorithm(self, parameters, context, feedback):
         path = self.parameterAsFile(parameters, self.INPUT, context)
@@ -408,6 +438,16 @@ class ImportOlexDepth(QgsProcessingAlgorithm):
             raise QgsProcessingException("Could not create the output layer")
         estimate = ox.estimate_depth_points(path)
         feedback.pushInfo(f"About {estimate:,} points in {os.path.basename(path)}")
+        header = ox.depth_header(path)
+        if header:
+            feedback.pushInfo(f"Olex {ql.depth_label(header) or 'depth data'}"
+                              + (f", Olex {header['olex_version']}" if header.get("olex_version") else "")
+                              + (" (serial number from the file name)" if header.get("source") == "file name" else ""))
+        if context.willLoadLayerOnCompletion(dest):
+            details = context.layerToLoadOnCompletionDetails(dest)
+            if ql.depth_label(header):   # "Depth points" does not hold the file name: always add it
+                details.name = f"{details.name} ({ql.depth_label(header)})"
+            details.setPostProcessor(_DepthHeaderPostProcessor.create(header, path))
         written, read = 0, 0
         batch = []
 
@@ -456,4 +496,5 @@ class ImportOlexDepth(QgsProcessingAlgorithm):
                 f"{sum(stray.values()):,} points lie far from the rest of the data, for example at "
                 + ", ".join(f"{abs(la)}°{'N' if la >= 0 else 'S'} {abs(lo)}°{'E' if lo >= 0 else 'W'}" for la, lo in list(stray)[:5])
                 + ". Some Olex depth stores hold a few such records; select and delete them if they are not real.")
-        return {self.OUTPUT: dest}
+        return {self.OUTPUT: dest, self.SERIAL: header.get("serial", ""),
+                self.EXPORTED: header.get("exported", ""), self.OLEX_VERSION: header.get("olex_version", "")}

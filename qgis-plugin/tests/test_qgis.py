@@ -291,6 +291,35 @@ class TestDepth(unittest.TestCase):  # noqa: D101
                 self.assertEqual(layer.crs().authid(), "EPSG:4326")
                 del layer
 
+    def test_depth_header(self):
+        # made-up header and serial number
+        import gzip
+        from olex_tools.plugin import add_depth_layer
+        text = ("# Eksport av ekte  Mandag 3/2-2025 07:05:09  Olex 12.1 sn4321\n"
+                "# Format: lat lon dybde [ hardhet ] \n"
+                "30.1000000 -5.1000000 20.00\n30.1000100 -5.1000000 21.00\n")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            path = os.path.join(tmp, "Testboat_export.gz")
+            with open(path, "wb") as fh:
+                fh.write(gzip.compress(text.encode(ox.ENCODING)))
+            r = processing.run("olex:importolexdepth", {"INPUT": path, "CELL": 0, "OUTPUT": "TEMPORARY_OUTPUT"})
+            self.assertEqual((r["SERIAL"], r["EXPORTED"], r["OLEX_VERSION"]), ("4321", "2025-02-03 07:05:09", "12.1"))
+            added = add_depth_layer(r["OUTPUT"], "Testboat_export", 0, path=path)
+            layer = added[0][1]
+            self.assertEqual(layer.name(), "Testboat_export depths (sn4321, exported 2025-02-03 07:05)")
+            md = layer.metadata()
+            self.assertIn("Olex plotter serial number: 4321", md.abstract())
+            self.assertIn("Exported: 2025-02-03 07:05:09", md.abstract())
+            self.assertIn("sn4321", md.keywords().get("Olex", []))
+            self.assertEqual(layer.customProperty("olex/serial"), "4321")
+            # a binary store: no header, serial number from the file name, not repeated in the name
+            store = os.path.join(tmp, "Testboat_sn4321.gz")
+            with open(store, "wb") as fh:
+                fh.write(gzip.compress(b"Format 3\x00" + bytes(16)))
+            r = processing.run("olex:importolexdepth", {"INPUT": store, "CELL": 0, "OUTPUT": "TEMPORARY_OUTPUT"})
+            self.assertEqual((r["SERIAL"], r["EXPORTED"]), ("4321", ""))
+            QgsProject.instance().removeAllMapLayers()
+
     def test_depth_store(self):
         import gzip
         from test_olexfile import store_record

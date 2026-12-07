@@ -97,7 +97,8 @@ class OlexPlugin:
                 return
             outputs = temp_outputs(base, ["OUTPUT"])
             self._run_task("olex:importolexdepth", {"INPUT": path, "CELL": cell, **outputs},
-                           lambda results: self._added(path, add_depth_layer(results["OUTPUT"], base, cell)),
+                           lambda results: self._added(path, add_depth_layer(results["OUTPUT"], base, cell,
+                                                                             path=path)),
                            f"Olex depth {base}")
             bar.pushInfo("Olex", f"Reading {os.path.basename(path)} in the background")
             return
@@ -224,13 +225,15 @@ def add_result_layers(result, base: str, project: QgsProject = None):
     return added
 
 
-def add_depth_layer(value, base: str, cell: float, project: QgsProject = None):
+def add_depth_layer(value, base: str, cell: float, project: QgsProject = None, path: str = ""):
     project = project or QgsProject.instance()
     layer = _as_layer(value, "depth", project)
     if layer is None or not layer.isValid() or layer.featureCount() == 0:
         return []
     title = f"depths ({cell:g} m cells)" if cell > 0 else "depths"
-    layer.setName(f"{base} {title}")
+    header = ox.depth_header(path) if path else {}
+    layer.setName(f"{base} {title}{ql.depth_name_suffix(header)}")
+    ql.apply_depth_header(layer, header, path)
     style_depth_layer(layer)
     project.addMapLayer(layer, False)
     project.layerTreeRoot().insertLayer(0, layer)

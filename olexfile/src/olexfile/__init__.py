@@ -289,6 +289,65 @@ def sniff(path: str) -> str:
     return "unknown"
 
 
+# First line of an Olex text depth export, for example
+#   "# Eksport av ekte  Torsdag 15/4-2021 21:32:05  Olex 11.6 sn1234"
+_HEADER_TIME = re.compile(r"(\d{1,2})/(\d{1,2})-(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})")
+_HEADER_VERSION = re.compile(r"\bOlex\s+(\d+(?:\.\d+)*)")
+_SERIAL = re.compile(r"(?:^|[^A-Za-z0-9])sn[ _-]?(\d{3,7})(?![0-9])", re.IGNORECASE)
+
+
+def depth_header(path: str) -> Dict[str, str]:
+    """What an Olex depth file says about where it came from:
+
+    - 'serial': the plotter serial number ('1234' from 'sn1234');
+    - 'exported': the export time, 'YYYY-MM-DD HH:MM:SS', in the plotter's clock (no time
+      zone is given);
+    - 'olex_version': the Olex software version ('11.6');
+    - 'header': the first header line, without the '#';
+    - 'source': 'header' or 'file name'.
+
+    Text exports have these in their first line. Binary depth stores ('Format 3') have no
+    header; for them, and for a text export whose header has no serial, the serial is taken
+    from the file name when the name holds 'sn<digits>' ('Boat_sn1234_2025-02-03.gz').
+    Keys that are not found are left out; an unreadable file gives {}."""
+    out: Dict[str, str] = {}
+    try:
+        kind = sniff(path)
+        if kind == "depth_xyz":
+            with open_text(path) as fh:
+                for _, line in zip(range(5), fh):
+                    line = line.strip()
+                    if not line.startswith("#"):
+                        break
+                    text = line.lstrip("#").strip()
+                    if text.lower().startswith("format:"):
+                        continue
+                    out.setdefault("header", text)
+                    m = _HEADER_TIME.search(text)
+                    if m and "exported" not in out:
+                        day, month, year, hh, mm, ss = (int(g) for g in m.groups())
+                        try:
+                            out["exported"] = datetime(year, month, day, hh, mm, ss).strftime("%Y-%m-%d %H:%M:%S")
+                        except ValueError:
+                            pass
+                    m = _HEADER_VERSION.search(text)
+                    if m:
+                        out.setdefault("olex_version", m.group(1))
+                    m = _SERIAL.search(text)
+                    if m:
+                        out.setdefault("serial", m.group(1))
+    except (OSError, EOFError, ValueError, zipfile.BadZipFile, zlib.error):
+        return {}
+    if out:
+        out["source"] = "header"
+    if "serial" not in out:
+        m = _SERIAL.search(os.path.basename(path))
+        if m:
+            out["serial"] = m.group(1)
+            out["source"] = "header and file name" if out.get("source") == "header" else "file name"
+    return out
+
+
 DEPTH_LINE = re.compile(r"^\s*(-?\d+\.\d+)\s+(-?\d+\.\d+)\s+(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?))?\s*$")
 
 
