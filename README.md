@@ -7,8 +7,10 @@ Two parts, with two licences:
 | [olexfile](olexfile) | Python library: read and write Olex plot files, depth exports and binary depth stores. Standard library only, no QGIS | MIT |
 | [qgis-plugin](qgis-plugin) | QGIS plugin "Olex Tools", built on a copy of the library | GPL-2.0-or-later (required for the QGIS plugin repository) |
 
-Olex is a trademark of Olex AS. This project is not made or supported by Olex AS. Not for
-navigation.
+For [Olex](https://olex.no) chart plotter files: the plotter and seabed mapping software by
+Olex AS. Olex is the name and trademark of Olex AS. This is an independent project, not made,
+supported or endorsed by Olex AS. Subsea cable data for Olex comes from [KIS-ORCA](https://kis-orca.org/).
+Not for navigation.
 
 ## Notes
 

@@ -1,6 +1,6 @@
 # Olex Tools for QGIS
 
-A QGIS plugin that reads and writes Olex plotter files.
+A QGIS plugin that reads and writes [Olex](https://olex.no) plotter files.
 
 - **Add Olex File…** (Vector › Olex, and a toolbar button) adds an Olex file as a group of
   layers: marks, lines, areas, circles and named positions. Lines and areas are coloured by
@@ -10,7 +10,7 @@ A QGIS plugin that reads and writes Olex plotter files.
 - **Processing Toolbox › Olex**: "Import Olex file", "Export to Olex file" and "Import Olex
   depth data (text export or binary store)", for models and batch runs.
 
-It reads plotter exports (`olexplot.gz`), plain text, the KIS-ORCA subsea cable files for Olex,
+It reads plotter exports (`olexplot.gz`), plain text, the [KIS-ORCA](https://kis-orca.org/) subsea cable files for Olex,
 Olex depth exports (text) and, **experimentally**, binary Olex depth stores (`Format 3`). Depth
 data can be averaged into grid cells; 50 m cells turn about 5.6 million soundings into about
 half a million points.

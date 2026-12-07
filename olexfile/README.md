@@ -1,8 +1,8 @@
 # olexfile
 
-Read and write Olex plotter files with the Python standard library only.
+Read and write [Olex](https://olex.no) plotter files with the Python standard library only.
 
-- **Plot files** (`olexplot.gz`, plain text, or a zip such as the KIS-ORCA cable files):
+- **Plot files** (`olexplot.gz`, plain text, or a zip such as the [KIS-ORCA](https://kis-orca.org/) cable files):
   marks, lines, areas, circles, names and notes. `read_path()` and `write_path()`.
 - **Depth exports** (text, `# Format: lat lon dybde [ hardhet ]`): `iter_depth()` streams the
   soundings, `bin_depth()` averages them into grid cells.
