@@ -112,6 +112,8 @@ class TestImport(unittest.TestCase):
             total.append((key, back.counts()))
             if key == "CIRCLES":
                 self.assertEqual(back.blocks[0].rutetype, "Sirkel")
+            if key == "MARKS":   # Fikspos survives the round trip
+                self.assertEqual(sum(b.fikspos for b in back.blocks), 1)
             if key == "LINES":
                 self.assertEqual(back.blocks[0].colour, "Rod")
                 self.assertEqual(back.blocks[0].positions[0].time, 1280586205)
@@ -242,6 +244,18 @@ class TestDepth(unittest.TestCase):  # noqa: D101
             from qgis.core import QgsProcessingException
             with self.assertRaises(QgsProcessingException):
                 run_import(path)
+
+    def test_damaged_depth_file(self):
+        import gzip
+        from qgis.core import QgsProcessingException
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cut.gz")
+            data = gzip.compress(DEPTH.encode(ox.ENCODING) * 50)
+            with open(path, "wb") as fh:
+                fh.write(data[: len(data) // 2])   # gzip cut short
+            with self.assertRaises(QgsProcessingException):
+                processing.run("olex:importolexdepth", {"INPUT": path, "CELL": 0,
+                                                        "OUTPUT": os.path.join(tmp, "o.gpkg")})
 
     def test_plot_tool_refuses_depth_file(self):
         import gzip

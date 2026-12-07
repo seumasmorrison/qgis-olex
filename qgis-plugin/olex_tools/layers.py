@@ -5,12 +5,12 @@ import re
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from qgis.core import (
-    QgsFeature, QgsField, QgsFields, QgsGeometry, QgsPointXY, QgsWkbTypes,
+    Qgis, QgsFeature, QgsField, QgsFields, QgsGeometry, QgsPointXY, QgsWkbTypes,
 )
 
 from . import olexfile as ox
 
-try:   # QGIS 3.38 and later (and QGIS 4): QMetaType field types
+try:   # QGIS 3.38 and later, and QGIS 4: QMetaType field types
     from qgis.PyQt.QtCore import QMetaType
     _STRING, _INT, _LONG, _DOUBLE = (QMetaType.Type.QString, QMetaType.Type.Int,
                                      QMetaType.Type.LongLong, QMetaType.Type.Double)
@@ -25,9 +25,12 @@ LAYER_TITLES = {
     "marks": "marks", "lines": "lines", "areas": "areas", "circles": "circles",
     "named_positions": "named positions",
 }
+# Scoped enums (QGIS 3.30 and later): QGIS 4 drops the old QgsWkbTypes.Point style names.
+WKB_POINT, WKB_LINE, WKB_POLYGON = Qgis.WkbType.Point, Qgis.WkbType.LineString, Qgis.WkbType.Polygon
+GEOM_POINT, GEOM_LINE, GEOM_POLYGON = Qgis.GeometryType.Point, Qgis.GeometryType.Line, Qgis.GeometryType.Polygon
 GEOMETRY = {
-    "marks": QgsWkbTypes.Point, "lines": QgsWkbTypes.LineString, "areas": QgsWkbTypes.Polygon,
-    "circles": QgsWkbTypes.Polygon, "named_positions": QgsWkbTypes.Point,
+    "marks": WKB_POINT, "lines": WKB_LINE, "areas": WKB_POLYGON,
+    "circles": WKB_POLYGON, "named_positions": WKB_POINT,
 }
 _COMMON = [("block", _INT), ("route", _STRING), ("rutetype", _STRING), ("colour", _STRING),
            ("plottsett", _STRING), ("symbol", _STRING), ("name", _STRING), ("notes", _STRING),
@@ -187,12 +190,18 @@ def _text(value) -> Optional[str]:
     return text if text and text.upper() != "NULL" else None
 
 
-def _int(value) -> Optional[int]:
+def _float(value) -> Optional[float]:
     text = _text(value)
     try:
-        return int(float(text)) if text is not None else None
+        number = float(text) if text is not None else None
     except ValueError:
         return None
+    return number if number is not None and number == number and abs(number) != float("inf") else None
+
+
+def _int(value) -> Optional[int]:
+    number = _float(value)
+    return int(number) if number is not None else None
 
 
 def feature_blocks(feature: QgsFeature, geom: QgsGeometry, *, name: Optional[str], notes: List[str],
@@ -202,14 +211,16 @@ def feature_blocks(feature: QgsFeature, geom: QgsGeometry, *, name: Optional[str
     attrs = {}
     if use_olex_fields:
         names = feature.fields().names()
-        for key in ("symbol", "colour", "plottsett", "time", "rutetype", "route",
+        for key in ("symbol", "colour", "plottsett", "time", "rutetype", "route", "fikspos",
                     "centre_lon", "centre_lat"):
             if key in names:
                 attrs[key] = feature[key]
     symbol = _text(attrs.get("symbol")) or symbol
     colour = _text(attrs.get("colour")) or colour
     plottsett = _text(attrs.get("plottsett")) or plottsett
-    when = _int(attrs.get("time")) or when
+    time_in = _int(attrs.get("time"))
+    when = time_in if time_in is not None else when
+    fikspos = bool(_int(attrs.get("fikspos")))
     route = _text(attrs.get("route")) or "uten navn"
     rutetype_in = _text(attrs.get("rutetype"))
     note_block = [notes] if notes else []
@@ -225,12 +236,12 @@ def feature_blocks(feature: QgsFeature, geom: QgsGeometry, *, name: Optional[str
         return ox.Position(lat=pt.y(), lon=pt.x(), time=when, symbol=symbol, name=label)
 
     blocks: List[ox.Block] = []
-    if gtype == QgsWkbTypes.PointGeometry:
+    if gtype == GEOM_POINT:
         pts = geom.asMultiPoint() if multi else [geom.asPoint()]
         for pt in pts:
-            blocks.append(ox.Block(route=route, plottsett=plottsett,
+            blocks.append(ox.Block(route=route, plottsett=plottsett, fikspos=fikspos,
                                    positions=[pos(pt, name)], notes=[list(n) for n in note_block]))
-    elif gtype == QgsWkbTypes.LineGeometry:
+    elif gtype == GEOM_LINE:
         parts = geom.asMultiPolyline() if multi else [geom.asPolyline()]
         rutetype = rutetype_in if rutetype_in in ox.LINE_TYPES else "Linje"
         for part in parts:
@@ -240,9 +251,9 @@ def feature_blocks(feature: QgsFeature, geom: QgsGeometry, *, name: Optional[str
             positions[0].name = name
             blocks.append(ox.Block(route=route, rutetype=rutetype, colour=colour, plottsett=plottsett,
                                    positions=positions, notes=[list(n) for n in note_block]))
-    elif gtype == QgsWkbTypes.PolygonGeometry:
+    elif gtype == GEOM_POLYGON:
         polys = geom.asMultiPolygon() if multi else [geom.asPolygon()]
-        centre = (attrs.get("centre_lon"), attrs.get("centre_lat"))
+        centre_lon, centre_lat = _float(attrs.get("centre_lon")), _float(attrs.get("centre_lat"))
         for poly in polys:
             if not poly:
                 continue
@@ -251,8 +262,8 @@ def feature_blocks(feature: QgsFeature, geom: QgsGeometry, *, name: Optional[str
                 ring = ring[:-1]
             if len(ring) < 3:
                 continue
-            if rutetype_in == "Sirkel" and None not in centre and _text(centre[0]) is not None:
-                c = ox.Position(lat=float(centre[1]), lon=float(centre[0]), time=when, symbol=symbol)
+            if rutetype_in == "Sirkel" and centre_lon is not None and centre_lat is not None:
+                c = ox.Position(lat=centre_lat, lon=centre_lon, time=when, symbol=symbol)
                 positions = [c] + [pos(p) for p in ring + ring[:1]]
                 positions[0].name = name
                 blocks.append(ox.Block(route=route, rutetype="Sirkel", colour=colour, plottsett=plottsett,

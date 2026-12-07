@@ -49,6 +49,7 @@ import re
 import struct
 import time
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
@@ -179,7 +180,7 @@ def read_path(path: str) -> OlexFile:
         raise ValueError("this is an Olex depth store (binary 'Format 3'), not a plot file")
     if kind == "depth_xyz":
         raise ValueError("this is an Olex depth export (lat lon depth); "
-                         "use 'Import Olex depth export' instead")
+                         "use 'Import Olex depth data' instead")
     with open_text(path) as fh:
         return parse(fh)
 
@@ -195,6 +196,13 @@ class _Text:
         self._closers = []
 
     def __enter__(self):
+        try:
+            return self._open()
+        except BaseException:
+            self.__exit__()   # close what was opened before the error
+            raise
+
+    def _open(self):
         raw = open(self.path, "rb")
         self._closers.append(raw)
         head = raw.read(4)
@@ -234,6 +242,14 @@ def open_text(path: str) -> _Text:
 
 
 def _head_bytes(path: str, n: int = 4096) -> bytes:
+    """The first n bytes of the decompressed content; b"" when the file cannot be read."""
+    try:
+        return _head_bytes_raw(path, n)
+    except (OSError, EOFError, ValueError, zipfile.BadZipFile, zlib.error):
+        return b""
+
+
+def _head_bytes_raw(path: str, n: int) -> bytes:
     with open(path, "rb") as raw:
         head = raw.read(4)
         raw.seek(0)
@@ -278,6 +294,8 @@ DEPTH_LINE = re.compile(r"^\s*(-?\d+\.\d+)\s+(-?\d+\.\d+)\s+(-?\d+(?:\.\d+)?)(?:
 
 def gzip_size(path: str) -> Optional[int]:
     """Uncompressed size of a plain gzip file (from its trailer, modulo 4 GiB), else None."""
+    if os.path.getsize(path) < 18:   # smallest possible gzip file
+        return None
     with open(path, "rb") as fh:
         if fh.read(2) != b"\x1f\x8b":
             return None
@@ -299,6 +317,13 @@ class _Binary:
         self._closers = []
 
     def __enter__(self):
+        try:
+            return self._open()
+        except BaseException:
+            self.__exit__()   # close what was opened before the error
+            raise
+
+    def _open(self):
         raw = open(self.path, "rb")
         self._closers.append(raw)
         head = raw.read(4)
@@ -388,14 +413,16 @@ def stray_squares(squares: dict, few: int = 100, share: float = 0.001) -> dict:
 
 
 def estimate_depth_points(path: str) -> int:
-    """Number of points in a depth file: exact for a binary store, rough for a text export
-    (about 27 bytes a line)."""
-    if sniff(path) == "depth_store":
+    """Number of points in a depth file, for progress: the number of records for a gzip or plain
+    binary store, otherwise rough (about 27 bytes a text line)."""
+    store = sniff(path) == "depth_store"
+    if store:
         n = store_point_count(path)
         if n is not None:
             return n
+    # rough: for a zip this is the compressed size, so it can be low
     size = gzip_size(path) or os.path.getsize(path)
-    return max(1, size // (STORE_RECORD.size if sniff(path) == "depth_store" else 27))
+    return max(1, size // (STORE_RECORD.size if store else 27))
 
 
 def iter_depth(path: str):
@@ -412,10 +439,14 @@ def iter_depth(path: str):
             if len(parts) < 3:
                 continue
             try:
-                yield (float(parts[0]), float(parts[1]), float(parts[2]),
-                       float(parts[3]) if len(parts) > 3 else None)
+                lat, lon, depth = float(parts[0]), float(parts[1]), float(parts[2])
+                hardness = float(parts[3]) if len(parts) > 3 else None
             except ValueError:
                 continue
+            # skip NaN, inf and impossible positions, as for a binary store
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 and math.isfinite(depth)):
+                continue
+            yield lat, lon, depth, hardness
 
 
 def bin_depth(points, cell_m: float):
@@ -423,6 +454,8 @@ def bin_depth(points, cell_m: float):
 
     Yields (lat, lon, mean depth, min depth, max depth, count) per cell; lat and lon are the
     mean position of the points in the cell."""
+    if not cell_m > 0:
+        raise ValueError("cell size must be more than 0 m")
     cells = {}
     dlat = cell_m / 111320.0
     # the east-west size of a cell follows the latitude of its row, so cells stay about cell_m
@@ -521,7 +554,7 @@ def distance_m(a: Tuple[float, float], b: Tuple[float, float]) -> float:
     """Great-circle distance in metres between two (lon, lat) points in degrees."""
     lon1, lat1, lon2, lat2 = map(math.radians, (a[0], a[1], b[0], b[1]))
     h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
-    return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(h))
+    return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(min(1.0, h)))
 
 
 def circle_parts(block: Block) -> Tuple[Tuple[float, float], List[Tuple[float, float]], float]:
@@ -532,8 +565,12 @@ def circle_parts(block: Block) -> Tuple[Tuple[float, float], List[Tuple[float, f
     return centre, ring, radius
 
 
-def utc_text(seconds: int) -> str:
-    return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def utc_text(seconds: int) -> Optional[str]:
+    """ISO 8601 UTC time, or None for a time that cannot be shown (negative or very large)."""
+    try:
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------------------
@@ -547,26 +584,34 @@ def _latin1_safe(text: str) -> str:
     return text.encode(ENCODING, errors="replace").decode(ENCODING)
 
 
+def _one_line(text) -> str:
+    """A value for one line of the file: a line break in it would start a new (wrong) line."""
+    return " ".join(str(text).splitlines())
+
+
 def block_lines(block: Block) -> List[str]:
     """The text lines of one block (without the blank separator line)."""
-    lines = ["Rute " + (block.route or "uten navn")]
+    lines = ["Rute " + _one_line(block.route or "uten navn")]
     if block.rutetype:
-        lines.append("Rutetype " + block.rutetype)
+        lines.append("Rutetype " + _one_line(block.rutetype))
     if block.colour:
-        lines.append("Linjefarge " + block.colour)
+        lines.append("Linjefarge " + _one_line(block.colour))
     if block.plottsett:
-        lines.append("Plottsett " + str(block.plottsett))
+        lines.append("Plottsett " + _one_line(block.plottsett))
     if block.fikspos:
         lines.append("Fikspos")
     if block.levetid:
-        lines.append("Levetid " + str(block.levetid))
+        lines.append("Levetid " + _one_line(block.levetid))
+    # other block lines that this module does not interpret, kept so that a read and write
+    # round trip loses nothing (stray Navn / MTekst lines would attach to the wrong place)
+    lines.extend(_one_line(e) for e in block.extra if e.split(" ", 1)[0] not in ("Navn", "MTekst"))
     for p in block.positions:
-        lines.append(f"{_fmt(p.lat)} {_fmt(p.lon)} {int(p.time)} {p.symbol}")
+        lines.append(f"{_fmt(p.lat)} {_fmt(p.lon)} {int(p.time)} {_one_line(p.symbol)}")
         if p.name:
-            lines.append("Navn " + p.name.replace("\n", " "))
+            lines.append("Navn " + _one_line(p.name))
     for note in block.notes:
         for i, text in enumerate(note):
-            lines.append(f"MTekst {i}:{text}")
+            lines.append(f"MTekst {i}:{_one_line(text)}")
     return [_latin1_safe(l) for l in lines]
 
 

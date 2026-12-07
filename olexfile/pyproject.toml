@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "olexfile"
-version = "0.2.1"
+version = "0.2.2"
 description = "Read and write Olex plotter files: plot files, depth exports and binary depth stores"
 readme = "README.md"
 license = {text = "MIT"}

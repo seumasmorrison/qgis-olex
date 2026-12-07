@@ -51,6 +51,13 @@ class OlexPlugin:
             self.iface.removePluginVectorMenu(MENU, action)
             self.iface.removeVectorToolBarIcon(action)
         self.actions = []
+        for task, _context, _feedback in list(self._tasks):   # running imports
+            try:
+                task.executed.disconnect()
+                task.cancel()
+            except (RuntimeError, TypeError):   # already finished and deleted
+                pass
+        self._tasks = []
         if self.provider is not None:
             QgsApplication.processingRegistry().removeProvider(self.provider)
             self.provider = None
@@ -70,12 +77,12 @@ class OlexPlugin:
         bar = self.iface.messageBar()
         try:
             kind = ox.sniff(path)
+            estimate = ox.estimate_depth_points(path) if kind in ("depth_xyz", "depth_store") else 0
         except Exception as exc:
             QMessageBox.warning(self.iface.mainWindow(), "Olex", f"Could not read {path}:\n{exc}")
             return
         base = base_name(path)
         if kind in ("depth_xyz", "depth_store"):
-            estimate = ox.estimate_depth_points(path)
             suggested = 0.0 if estimate <= LARGE_POINTS else 50.0
             what = ("a depth export" if kind == "depth_xyz" else
                     "a binary Olex depth store (EXPERIMENTAL reader: position and depth only;\n"
@@ -92,6 +99,7 @@ class OlexPlugin:
             self._run_task("olex:importolexdepth", {"INPUT": path, "CELL": cell, **outputs},
                            lambda results: self._added(path, add_depth_layer(results["OUTPUT"], base, cell)),
                            f"Olex depth {base}")
+            bar.pushInfo("Olex", f"Reading {os.path.basename(path)} in the background")
             return
         if kind != "plot":
             QMessageBox.warning(self.iface.mainWindow(), "Olex",
@@ -109,6 +117,9 @@ class OlexPlugin:
 
     def _run_task(self, alg_id, params, on_done, description):
         alg = QgsApplication.processingRegistry().createAlgorithmById(alg_id)
+        if alg is None:
+            QMessageBox.warning(self.iface.mainWindow(), "Olex", f"The Processing tool {alg_id} is not loaded.")
+            return
         context = QgsProcessingContext()
         context.setProject(QgsProject.instance())
         feedback = QgsProcessingFeedback()
@@ -160,9 +171,9 @@ def temp_outputs(base: str, keys):
 
     On disk rather than in memory, so big files do not fill the memory. QGIS deletes its
     temporary folder when it closes: save the layers (Export > Save Features As) to keep them."""
-    folder = os.path.join(QgsProcessingUtils.tempFolder(), "olex", f"{base}_{uuid.uuid4().hex[:8]}")
-    os.makedirs(folder, exist_ok=True)
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in base)
+    folder = os.path.join(QgsProcessingUtils.tempFolder(), "olex", f"{safe}_{uuid.uuid4().hex[:8]}")
+    os.makedirs(folder, exist_ok=True)
     return {k: os.path.join(folder, f"{safe}_{k.lower()}.gpkg") for k in keys}
 
 
@@ -180,11 +191,11 @@ def load_olex_file(path: str, project: QgsProject = None, split_notes: bool = Tr
     return add_result_layers(result, base, project)
 
 
-def _as_layer(value, name):
+def _as_layer(value, name, project: QgsProject = None):
     if isinstance(value, QgsVectorLayer):
         return value
     if isinstance(value, str) and value:
-        layer = QgsProject.instance().mapLayer(value)
+        layer = (project or QgsProject.instance()).mapLayer(value)
         if isinstance(layer, QgsVectorLayer):
             return layer
         return QgsVectorLayer(value, name, "ogr")
@@ -197,7 +208,7 @@ def add_result_layers(result, base: str, project: QgsProject = None):
     added = []
     # draw order, top first
     for name in ("named_positions", "marks", "lines", "circles", "areas"):
-        layer = _as_layer(result.get(name.upper()), name)
+        layer = _as_layer(result.get(name.upper()), name, project)
         if layer is None or not layer.isValid() or layer.featureCount() == 0:
             continue
         title = ql.LAYER_TITLES[name]
@@ -215,8 +226,8 @@ def add_result_layers(result, base: str, project: QgsProject = None):
 
 def add_depth_layer(value, base: str, cell: float, project: QgsProject = None):
     project = project or QgsProject.instance()
-    layer = _as_layer(value, "depth")
-    if layer is None or not layer.isValid():
+    layer = _as_layer(value, "depth", project)
+    if layer is None or not layer.isValid() or layer.featureCount() == 0:
         return []
     title = f"depths ({cell:g} m cells)" if cell > 0 else "depths"
     layer.setName(f"{base} {title}")
@@ -227,7 +238,7 @@ def add_depth_layer(value, base: str, cell: float, project: QgsProject = None):
 
 
 def style_depth_layer(layer: QgsVectorLayer) -> None:
-    """Small dots, coloured by depth (graduated, 0 m light to deep dark blue), no labels."""
+    """Small dots, coloured by depth in 8 equal-count classes (shallow light, deep dark blue)."""
     from qgis.core import QgsGradientColorRamp, QgsGraduatedSymbolRenderer, QgsClassificationQuantile
     from qgis.PyQt.QtGui import QColor
     sym = QgsMarkerSymbol.createSimple({"name": "circle", "size": "0.6", "outline_style": "no"})

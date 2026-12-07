@@ -2,6 +2,7 @@
 
 import gzip
 import io
+import math
 import os
 import sys
 import tempfile
@@ -235,6 +236,34 @@ class TestFileTypes(unittest.TestCase):
             self.assertEqual(len(pts), n)
             self.assertAlmostEqual(pts[-1][0], 55.0 + (n - 1) * 1e-6, delta=1e-7)
             self.assertEqual(pts[-1][2], float((n - 1) % 100))
+
+    def test_bad_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, blob in (("bad.zip", b"PK\x03\x04" + b"junk" * 10), ("bad.gz", b"\x1f\x8b"),
+                               ("empty.txt", b"")):
+                path = self.write(tmp, name, blob)
+                self.assertEqual(ox.sniff(path), "unknown", name)
+                self.assertIsNone(ox.gzip_size(path))
+            nan = self.write(tmp, "n.txt", b"# Format: lat lon dybde\n55.0 -5.0 nan\n95.0 -5.0 3.0\n55.0 -5.0 4.0\n")
+            self.assertEqual(list(ox.iter_depth(nan)), [(55.0, -5.0, 4.0, None)])
+        with self.assertRaises(ValueError):
+            list(ox.bin_depth([(55.0, -5.0, 1.0, None)], 0))
+        self.assertIsNone(ox.utc_text(10 ** 15))
+        self.assertAlmostEqual(ox.distance_m((0.0, 0.0), (180.0, 0.0)), math.pi * ox.EARTH_RADIUS_M, delta=1)
+
+    def test_written_values_stay_on_one_line(self):
+        olex = ox.parse(SAMPLE)
+        b = olex.blocks[1]
+        b.route = "a\nb"
+        b.positions[0].symbol = "Brun\rsirkel"
+        b.notes = [["one\nMTekst 9:injected"]]
+        b.extra = ["Ukjent 1", "Navn stray"]
+        text = ox.to_text(olex)
+        again = ox.parse(text)
+        self.assertEqual(len(again.blocks), len(olex.blocks))
+        self.assertEqual(again.blocks[1].notes, [["one MTekst 9:injected"]])
+        self.assertIn("Ukjent 1", again.blocks[1].extra)
+        self.assertNotIn("Navn stray", text)
 
     def test_stray_squares(self):
         squares = {(56, -6): 500000, (55, -6): 300000, (-89, 58): 3, (34, 135): 4,
