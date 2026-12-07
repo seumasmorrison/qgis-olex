@@ -1,0 +1,23 @@
+[general]
+name=Olex Tools
+qgisMinimumVersion=3.34
+qgisMaximumVersion=3.99
+description=Read and write Olex plotter files (olexplot .gz and KIS-ORCA Olex files)
+about=Adds Olex plotter files to QGIS as layers (marks, lines, areas, circles and named positions) and exports points, lines and polygons to an Olex file that the plotter can import. Also reads the KIS-ORCA subsea cable files for Olex. Also reads Olex depth exports (lat lon depth text) and, experimentally, binary Olex depth stores ('Format 3') into a point layer, with optional averaging into grid cells for large files. Processing tools: Olex > Import Olex file, Export to Olex file, Import Olex depth data. Uses only QGIS and the Python standard library. Not for navigation.
+version=0.2.1
+author=seumasmorrison
+email=seumasmorrison@users.noreply.github.com
+homepage=https://github.com/seumasmorrison/qgis-olex
+repository=https://github.com/seumasmorrison/qgis-olex
+tracker=https://github.com/seumasmorrison/qgis-olex/issues
+category=Vector
+tags=olex,plotter,fishing,kis-orca,cables,marine,import,export
+icon=icon.svg
+experimental=True
+deprecated=False
+hasProcessingProvider=yes
+server=False
+changelog=0.2.1 Areas are filled in their Olex colour, see-through (0.1.0 to 0.2.0 filled them dark blue, because QGIS reads an 8-digit hex colour as alpha first). Marks with no symbol are drawn. Clearer positions in the stray-point warning.
+    0.2.0 Reads binary Olex depth stores ('Format 3', EXPERIMENTAL: position and depth only), checked against text exports of the same plotters. Warns about a few stray points with no data around them. Cell averaging: the east-west cell size now follows the latitude of each row of cells; before, it came from the first point, so a stray first point made the cells too wide.
+    0.1.1 Opens plotter files that have no file extension. Exports areas that cross themselves (common in plotter files) instead of refusing the layer. Tested on 24 plotter files from 2018 to 2024.
+    0.1.0 First version: import and export, depth exports, background import, Processing tools, styles by Olex colour and symbol.

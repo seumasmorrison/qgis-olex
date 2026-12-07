@@ -1,0 +1,325 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Processing algorithms: import an Olex file, export features to an Olex file."""
+
+import os
+
+from qgis.core import (
+    QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsCsException, QgsFeatureSink, QgsProcessing,
+    QgsProcessingAlgorithm, QgsProcessingException, QgsProcessingParameterBoolean,
+    QgsProcessingParameterEnum, QgsProcessingParameterFeatureSink, QgsProcessingParameterFeatureSource,
+    QgsProcessingParameterField, QgsProcessingParameterFile, QgsProcessingParameterFileDestination,
+    QgsProcessingParameterNumber, QgsProcessingParameterString, QgsProcessingOutputNumber, QgsWkbTypes,
+    QgsFeature, QgsField, QgsFields, QgsGeometry, QgsPointXY,
+)
+
+from . import layers as ql
+from . import olexfile as ox
+
+WGS84 = QgsCoordinateReferenceSystem("EPSG:4326")
+# "All files (*)", not (*.*): plotter exports often have no extension, and Processing rejects a
+# file that does not match the filter.
+FILE_FILTER = "Olex files (*.gz *.zip *.txt *.olexplot);;All files (*)"
+
+try:
+    from qgis.core import Qgis
+    _NO_CHECK = Qgis.InvalidGeometryCheck.NoCheck
+except AttributeError:  # QGIS before 3.36
+    from qgis.core import QgsFeatureRequest
+    _NO_CHECK = QgsFeatureRequest.GeometryNoCheck
+
+
+class ImportOlex(QgsProcessingAlgorithm):
+    INPUT = "INPUT"
+    SPLIT_NOTES = "SPLIT_NOTES"
+    OUTPUTS = {name: name.upper() for name in ql.LAYERS}
+
+    def name(self):
+        return "importolex"
+
+    def displayName(self):
+        return "Import Olex file"
+
+    def shortHelpString(self):
+        return ("Reads an Olex plotter file (olexplot .gz, plain text, or a KIS-ORCA Olex zip) into "
+                "layers in WGS84 (EPSG:4326):\n"
+                "- marks: single positions (marks, repeaters, turbines)\n"
+                "- lines: lines, routes and tow lines (Rutetype Linje or Strek)\n"
+                "- areas: Rutetype Areal\n"
+                "- circles: Rutetype Sirkel, with radius_m\n"
+                "- named positions: line or area vertices that have a name (Navn)\n\n"
+                "Notes (MTekst) are kept in 'notes'. With 'Make fields from Key : value notes' on, "
+                "note lines such as KIS-ORCA's 'Detail : CABLE NAME' also become fields.\n\n"
+                "Times are UTC. Not for navigation.")
+
+    def createInstance(self):
+        return ImportOlex()
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterFile(
+            self.INPUT, "Olex file", behavior=QgsProcessingParameterFile.File, fileFilter=FILE_FILTER))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.SPLIT_NOTES, "Make fields from 'Key : value' notes (KIS-ORCA labels)", defaultValue=True))
+        for name in ql.LAYERS:
+            self.addParameter(QgsProcessingParameterFeatureSink(
+                self.OUTPUTS[name], ql.LAYER_TITLES[name].capitalize(),
+                type=QgsProcessing.TypeVectorPoint if ql.GEOMETRY[name] == QgsWkbTypes.Point
+                else QgsProcessing.TypeVectorLine if ql.GEOMETRY[name] == QgsWkbTypes.LineString
+                else QgsProcessing.TypeVectorPolygon,
+                optional=True, createByDefault=True))
+            self.addOutput(QgsProcessingOutputNumber(self.OUTPUTS[name] + "_COUNT",
+                                                     f"Number of {ql.LAYER_TITLES[name]}"))
+
+    def processAlgorithm(self, parameters, context, feedback):
+        path = self.parameterAsFile(parameters, self.INPUT, context)
+        if not path or not os.path.isfile(path):
+            raise QgsProcessingException(f"File not found: {path}")
+        feedback.pushInfo(f"Reading {path}")
+        kind = ox.sniff(path)
+        if kind in ("depth_xyz", "depth_store"):
+            raise QgsProcessingException("This is an Olex depth file, not a plot file: "
+                                         "use 'Import Olex depth data'.")
+        try:
+            olex = ox.read_path(path)
+        except Exception as exc:   # bad zip, gzip, depth store ...
+            raise QgsProcessingException(f"Could not read {path} as an Olex file: {exc}")
+        if olex.header:
+            feedback.pushInfo("Header: " + " / ".join(olex.header))
+        feedback.pushInfo(f"{len(olex.blocks)} blocks: " +
+                          ", ".join(f"{k} {v}" for k, v in sorted(olex.counts().items())))
+        fields, feats = ql.features(olex, self.parameterAsBool(parameters, self.SPLIT_NOTES, context))
+        results = {}
+        for i, name in enumerate(ql.LAYERS):
+            key = self.OUTPUTS[name]
+            sink, dest = self.parameterAsSink(parameters, key, context, fields[name], ql.GEOMETRY[name], WGS84)
+            results[key + "_COUNT"] = len(feats[name])
+            if sink is None:
+                continue
+            for f in feats[name]:
+                if feedback.isCanceled():
+                    break
+                sink.addFeature(f, QgsFeatureSink.FastInsert)
+            results[key] = dest
+            feedback.setProgress(100.0 * (i + 1) / len(ql.LAYERS))
+            feedback.pushInfo(f"{ql.LAYER_TITLES[name]}: {len(feats[name])}")
+        return results
+
+
+class ExportOlex(QgsProcessingAlgorithm):
+    INPUT = "INPUT"
+    NAME_FIELD = "NAME_FIELD"
+    NOTE_FIELDS = "NOTE_FIELDS"
+    SYMBOL = "SYMBOL"
+    COLOUR = "COLOUR"
+    PLOTTSETT = "PLOTTSETT"
+    USE_OLEX_FIELDS = "USE_OLEX_FIELDS"
+    OUTPUT = "OUTPUT"
+    COLOURS = list(ox.OLEX_COLOURS)
+
+    def name(self):
+        return "exportolex"
+
+    def displayName(self):
+        return "Export to Olex file"
+
+    def shortHelpString(self):
+        return ("Writes the features of a layer to an Olex plot file that an Olex plotter can import "
+                "(a .gz file; choose .txt for plain text). Tick 'Selected features only' to export "
+                "only the selection.\n\n"
+                "Points become marks, lines become Olex lines (Rutetype Linje), polygons become Olex "
+                "areas (Rutetype Areal). Multi-part features become one Olex object per part. "
+                "Features are transformed to WGS84.\n\n"
+                "Name field: written as the Olex name (Navn) of the mark, or of the first vertex of "
+                "a line or area. Note fields: written as an Olex note (MTekst), one line per field, "
+                "as 'field : value'.\n\n"
+                "With 'Use Olex fields' on, a layer made by 'Import Olex file' keeps its own symbols, "
+                "colours, plot sets, times and circles.")
+
+    def createInstance(self):
+        return ExportOlex()
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterFeatureSource(
+            self.INPUT, "Input layer",
+            [QgsProcessing.TypeVectorPoint, QgsProcessing.TypeVectorLine, QgsProcessing.TypeVectorPolygon]))
+        self.addParameter(QgsProcessingParameterField(
+            self.NAME_FIELD, "Name field (Olex Navn)", parentLayerParameterName=self.INPUT, optional=True))
+        self.addParameter(QgsProcessingParameterField(
+            self.NOTE_FIELDS, "Note fields (Olex MTekst)", parentLayerParameterName=self.INPUT,
+            optional=True, allowMultiple=True))
+        self.addParameter(QgsProcessingParameterString(
+            self.SYMBOL, "Symbol (for example Brunsirkel, Rødramme, Anker, Kryss)", defaultValue="Brunsirkel"))
+        self.addParameter(QgsProcessingParameterEnum(
+            self.COLOUR, "Line and area colour", options=self.COLOURS, defaultValue=self.COLOURS.index("Rod")))
+        self.addParameter(QgsProcessingParameterString(
+            self.PLOTTSETT, "Plot set (Plottsett)", defaultValue="8"))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.USE_OLEX_FIELDS, "Use Olex fields (symbol, colour, plottsett, time, rutetype) where the layer has them",
+            defaultValue=True))
+        self.addParameter(QgsProcessingParameterFileDestination(
+            self.OUTPUT, "Olex file", fileFilter="Olex plot (*.gz);;Olex plain text (*.txt)"))
+
+    def processAlgorithm(self, parameters, context, feedback):
+        # Olex areas are often self-intersecting; the plotter does not mind, so do not let
+        # Processing refuse or drop them.
+        context.setInvalidGeometryCheck(_NO_CHECK)
+        source = self.parameterAsSource(parameters, self.INPUT, context)
+        if source is None:
+            raise QgsProcessingException("No input layer")
+        name_field = self.parameterAsString(parameters, self.NAME_FIELD, context) or None
+        as_strings = getattr(self, "parameterAsStrings", None) or self.parameterAsFields   # 3.40+
+        note_fields = as_strings(parameters, self.NOTE_FIELDS, context) or []
+        symbol = self.parameterAsString(parameters, self.SYMBOL, context).strip() or "Brunsirkel"
+        colour = self.COLOURS[self.parameterAsEnum(parameters, self.COLOUR, context)]
+        plottsett = self.parameterAsString(parameters, self.PLOTTSETT, context).strip() or "8"
+        use_olex = self.parameterAsBool(parameters, self.USE_OLEX_FIELDS, context)
+        out_path = self.parameterAsFileOutput(parameters, self.OUTPUT, context)
+        if not out_path.lower().endswith((".gz", ".txt")):
+            out_path += ".gz"
+
+        xform = QgsCoordinateTransform(source.sourceCrs(), WGS84, context.transformContext())
+        when = ox.now_seconds()
+        olex = ox.OlexFile(header=["Ferdig forenklet"])
+        total = source.featureCount() or 1
+        skipped = 0
+        for i, feature in enumerate(source.getFeatures()):
+            if feedback.isCanceled():
+                break
+            geom = feature.geometry()
+            if geom.isNull():
+                skipped += 1
+                continue
+            geom = type(geom)(geom)   # copy
+            try:
+                if geom.transform(xform) != 0:
+                    raise QgsCsException("transform failed")
+            except QgsCsException as exc:
+                skipped += 1
+                if skipped <= 5:
+                    feedback.reportError(f"Feature {feature.id()}: could not transform to WGS84 ({exc})")
+                continue
+            name = ql._text(feature[name_field]) if name_field else None
+            notes = []
+            for nf in note_fields:
+                value = ql._text(feature[nf])
+                if value is not None:
+                    notes.append(f"{nf} : {value}".replace("\n", " "))
+            blocks = ql.feature_blocks(feature, geom, name=name, notes=notes, symbol=symbol, colour=colour,
+                                       plottsett=plottsett, when=when, use_olex_fields=use_olex)
+            if not blocks:
+                skipped += 1
+            olex.blocks.extend(blocks)
+            feedback.setProgress(100.0 * i / total)
+        ox.write_path(olex, out_path)
+        feedback.pushInfo(f"Wrote {len(olex.blocks)} Olex objects to {out_path}" +
+                          (f"; skipped {skipped} features with no usable geometry" if skipped else ""))
+        return {self.OUTPUT: out_path}
+
+
+class ImportOlexDepth(QgsProcessingAlgorithm):
+    INPUT = "INPUT"
+    CELL = "CELL"
+    OUTPUT = "OUTPUT"
+    BATCH = 10000
+
+    def name(self):
+        return "importolexdepth"
+
+    def displayName(self):
+        return "Import Olex depth data (text export or binary store)"
+
+    def shortHelpString(self):
+        return ("Reads an Olex depth export: a text file (usually .gz) that starts with "
+                "'# Format: lat lon dybde [ hardhet ]', one sounding a line. These files can hold "
+                "millions of points.\n\n"
+                "Cell size: 0 keeps every point. A cell size in metres averages the points in each "
+                "cell into one point with the mean depth, the minimum and maximum depth and the "
+                "number of points (for example 50 m turns 5.6 million points into about 0.5 million).\n\n"
+                "Depths are as the plotter recorded them (metres below the transducer or as set on "
+                "the plotter), not Chart Datum. Write the output to a GeoPackage for large files. "
+                "Binary depth stores (the plotter's own depth file, which starts with 'Format 3') are "
+                "read too. That reader is EXPERIMENTAL: Olex does not publish the layout, and it was "
+                "worked out from plotter files and checked against text exports of the same "
+                "plotters. It gives position and depth only. Not for navigation.")
+
+    def createInstance(self):
+        return ImportOlexDepth()
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterFile(
+            self.INPUT, "Olex depth file (text export or binary store)", behavior=QgsProcessingParameterFile.File,
+            fileFilter=FILE_FILTER))
+        self.addParameter(QgsProcessingParameterNumber(
+            self.CELL, "Cell size in metres (0 = keep every point)", type=QgsProcessingParameterNumber.Double,
+            defaultValue=0.0, minValue=0.0))
+        self.addParameter(QgsProcessingParameterFeatureSink(
+            self.OUTPUT, "Depth points", type=QgsProcessing.TypeVectorPoint))
+
+    def processAlgorithm(self, parameters, context, feedback):
+        path = self.parameterAsFile(parameters, self.INPUT, context)
+        kind = ox.sniff(path)
+        if kind == "depth_store":
+            feedback.pushWarning("Binary Olex depth store ('Format 3'): the reader is experimental "
+                                 "(position and depth only). Check the result against the plotter.")
+        if kind == "plot":
+            raise QgsProcessingException("This is an Olex plot file; use 'Import Olex file'.")
+        if kind not in ("depth_xyz", "depth_store"):
+            raise QgsProcessingException("This does not look like an Olex depth export ('lat lon depth' lines).")
+        cell = self.parameterAsDouble(parameters, self.CELL, context)
+        fields = QgsFields()
+        for name in ("depth", "hardness", "depth_min", "depth_max"):
+            fields.append(QgsField(name, ql._DOUBLE))
+        fields.append(QgsField("n_points", ql._INT))
+        sink, dest = self.parameterAsSink(parameters, self.OUTPUT, context, fields, QgsWkbTypes.Point, WGS84)
+        if sink is None:
+            raise QgsProcessingException("Could not create the output layer")
+        estimate = ox.estimate_depth_points(path)
+        feedback.pushInfo(f"About {estimate:,} points in {os.path.basename(path)}")
+        written, read = 0, 0
+        batch = []
+
+        def flush():
+            nonlocal batch
+            if batch:
+                sink.addFeatures(batch, QgsFeatureSink.FastInsert)
+                batch = []
+
+        def counted(points):
+            nonlocal read
+            for p in points:
+                read += 1
+                if read % 100000 == 0:
+                    if feedback.isCanceled():
+                        return
+                    feedback.setProgress(min(99.0, (50.0 if cell > 0 else 100.0) * read / max(1, estimate)))
+                yield p
+
+        if cell > 0:
+            feedback.pushInfo(f"Averaging into {cell:g} m cells")
+            rows = ((la, lo, d, None, dmin, dmax, n)
+                    for la, lo, d, dmin, dmax, n in ox.bin_depth(counted(ox.iter_depth(path)), cell))
+        else:
+            rows = ((la, lo, d, h, d, d, 1) for la, lo, d, h in counted(ox.iter_depth(path)))
+        squares = {}   # 1-degree squares -> points, to report stray positions at the end
+        for la, lo, d, h, dmin, dmax, n in rows:
+            if feedback.isCanceled():
+                break
+            sq = (int(la // 1), int(lo // 1))
+            squares[sq] = squares.get(sq, 0) + n
+            f = QgsFeature(fields)
+            f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(lo, la)))
+            f.setAttributes([round(d, 2), h, dmin, dmax, n])
+            batch.append(f)
+            written += 1
+            if len(batch) >= self.BATCH:
+                flush()
+                if cell > 0 and written % 100000 == 0:
+                    feedback.setProgress(min(99.0, 50.0 + 50.0 * written / max(1, read)))
+        flush()
+        feedback.pushInfo(f"Read {read:,} points, wrote {written:,}")
+        stray = ox.stray_squares(squares)
+        if stray:
+            feedback.pushWarning(
+                f"{sum(stray.values()):,} points lie far from the rest of the data, for example at "
+                + ", ".join(f"{abs(la)}°{'N' if la >= 0 else 'S'} {abs(lo)}°{'E' if lo >= 0 else 'W'}" for la, lo in list(stray)[:5])
+                + ". Some Olex depth stores hold a few such records; select and delete them if they are not real.")
+        return {self.OUTPUT: dest}
